@@ -1,0 +1,7 @@
+# Only the build inputs belong in the Docker context.
+**
+!Dockerfile
+!build-native.sh
+!verify-wsq.sh
+!source/
+!source/nbis_v5_0_0.zip

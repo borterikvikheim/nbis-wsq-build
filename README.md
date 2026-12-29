@@ -6,11 +6,19 @@ Build NIST NBIS 5.0.0 command-line tools `cwsq` and `dwsq` from the original sou
 
 | Target | Environment | Status |
 | --- | --- | --- |
-| Linux x86-64 | Docker with Debian 12, or native Linux | A manual Debian 12 build was verified on 2026-12-27. The scripts have not been run with the original archive for this release. |
-| macOS arm64 and x86-64 | Mac with Apple Command Line Tools | Proposed procedure; needs a build and test on each architecture. |
-| Windows x86-64 | MSYS2 UCRT64 with MinGW-w64 | Proposed procedure; needs a build and test on Windows. |
+| Linux x86-64 | Docker with Debian 12, or native Linux | A manual Debian 12 build was verified on 2026-12-27. The GitHub workflow has not been run. |
+| macOS arm64 and x86-64 | Mac with Apple Command Line Tools | Workflow implemented but not run; each architecture needs a native build and test. |
+| Windows x86-64 | MSYS2 UCRT64 with MinGW-w64 | Workflow implemented but not run; native and ordinary PowerShell tests are pending. |
 
 The scripts validate the archive, build the tools, check their format and dependencies, and run a synthetic RAW-to-WSQ-to-RAW smoke test. A successful smoke test does not establish full WSQ conformance or suitability for real biometric images. The build procedure is repeatable, but generated binaries are not guaranteed to be byte-for-byte identical: Debian packages and native toolchains can change.
+
+## Manual GitHub Actions builds
+
+The [Build NBIS WSQ tools](.github/workflows/build-nbis.yml) workflow is implemented for manual use only. After the workflow is committed to the repository's default branch, open **Actions → Build NBIS WSQ tools → Run workflow**, choose `all` or one of `linux-x86_64`, `macos-arm64`, `macos-x86_64`, and `windows-x86_64`, then start the run. `all` is the default. The four builds are independent: one failure does not cancel the others. Concurrency allows one running and one pending workflow run per branch; a newer pending run may replace an older pending run.
+
+Each job downloads the original archive from the documented NIST address and verifies the pinned SHA-256 before building. Linux reuses `build-linux.sh` and the pinned Debian 12 Dockerfile. macOS and Windows reuse `build-native.sh`; the Windows job additionally runs the tools from ordinary PowerShell with MSYS2 and MinGW paths removed. The scripts produce binaries, checksums, build metadata, dependency reports, test results, a generated-rules diff, and logs in `dist/` on the runner. CI appends the Git commit to `BUILD-INFO.txt`. The workflow uploads no artifacts and publishes no binaries, source archive, or Docker image. Runner files are temporary; inspect the job logs and the **Job Summary** for the result of each platform.
+
+For a failed job, identify the first failed step and read its log. A download or digest failure means no build was attempted. A compilation failure may leave a temporary directory on that runner, but it is lost when the job ends; reproduce locally using the commands below to inspect retained files. A format, dependency, or smoke-test failure needs investigation before using that platform's binaries. A green job shows only that the scripted checks passed on that runner; it is not a release approval. This workflow has not yet been verified by a GitHub Actions run. For the first runs, select Linux, then macOS arm64, macOS x86-64, Windows x86-64, and finally `all` after platform-specific issues are addressed.
 
 ## Obtain the source archive
 
@@ -106,4 +114,4 @@ Before distributing binaries, verify their checksums after transfer and test on 
 - [GCC 10 porting notes](https://gcc.gnu.org/gcc-10/porting_to.html)
 - [MSYS2 environments](https://www.msys2.org/docs/environments/)
 
-[LICENSE](LICENSE) covers this repository's original scripts, Dockerfile, and documentation. NBIS source and binaries are outside that MIT license; see [NBIS-NOTICE.md](NBIS-NOTICE.md). The source archive and build outputs must not be committed to this repository. Before distributing NBIS binaries, inspect notices in the exact archive and any bundled third-party components.
+[LICENSE](LICENSE) covers this repository's original scripts, workflow, Dockerfile, and documentation. NBIS source and binaries are outside that MIT license; see [NBIS-NOTICE.md](NBIS-NOTICE.md). The source archive and build outputs must not be committed to this repository. Before distributing NBIS binaries, inspect notices in the exact archive and any bundled third-party components.

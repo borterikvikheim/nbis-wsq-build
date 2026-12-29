@@ -30,6 +30,7 @@ SHA256SUMS
 BUILD-INFO.txt
 DEPENDENCIES.txt
 TEST-RESULT.txt
+TEST-RESULT-POWERSHELL.txt
 build-rules.diff
 *.log
 *.tmp

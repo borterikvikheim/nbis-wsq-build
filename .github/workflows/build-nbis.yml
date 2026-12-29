@@ -1,0 +1,206 @@
+name: Build NBIS WSQ tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Platform to build
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - linux-x86_64
+          - macos-arm64
+          - macos-x86_64
+          - windows-x86_64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nbis-wsq-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    name: Select build targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - id: targets
+        env:
+          TARGET: ${{ inputs.target }}
+        shell: bash
+        run: |
+          case "$TARGET" in
+            all) matrix='{"include":[{"target":"linux-x86_64","runner":"ubuntu-24.04"},{"target":"macos-arm64","runner":"macos-15"},{"target":"macos-x86_64","runner":"macos-15-intel"},{"target":"windows-x86_64","runner":"windows-2025"}]}' ;;
+            linux-x86_64) matrix='{"include":[{"target":"linux-x86_64","runner":"ubuntu-24.04"}]}' ;;
+            macos-arm64) matrix='{"include":[{"target":"macos-arm64","runner":"macos-15"}]}' ;;
+            macos-x86_64) matrix='{"include":[{"target":"macos-x86_64","runner":"macos-15-intel"}]}' ;;
+            windows-x86_64) matrix='{"include":[{"target":"windows-x86_64","runner":"windows-2025"}]}' ;;
+            *) echo "Unsupported target: $TARGET" >&2; exit 1 ;;
+          esac
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: select
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - name: Check out build scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download and verify NIST archive (Linux and macOS)
+        id: source_unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --show-error --silent \
+            https://nigos.nist.gov/nist/nbis/nbis_v5_0_0.zip \
+            --output source/nbis_v5_0_0.zip
+          expected=0adf8ab0f6b0e4208de50ca00ba21d3d77112ecd66288757ddfed21f6bee92c3
+          if command -v sha256sum >/dev/null; then
+            actual="$(sha256sum source/nbis_v5_0_0.zip | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 source/nbis_v5_0_0.zip | awk '{print $1}')"
+          fi
+          [[ "$actual" == "$expected" ]] || { echo "NBIS archive SHA-256 mismatch: $actual" >&2; exit 1; }
+          echo 'NBIS archive SHA-256 verified.'
+
+      - name: Download and verify NIST archive (Windows)
+        id: source_windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -Uri 'https://nigos.nist.gov/nist/nbis/nbis_v5_0_0.zip' -OutFile 'source/nbis_v5_0_0.zip'
+          $expected = '0adf8ab0f6b0e4208de50ca00ba21d3d77112ecd66288757ddfed21f6bee92c3'
+          $actual = (Get-FileHash 'source/nbis_v5_0_0.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "NBIS archive SHA-256 mismatch: $actual" }
+          Write-Output 'NBIS archive SHA-256 verified.'
+
+      - name: Build and verify Linux x86-64
+        id: build_linux
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]]
+          bash build-linux.sh
+          printf 'Git commit: %s\n' "$GITHUB_SHA" >> dist/linux-x86_64/BUILD-INFO.txt
+
+      - name: Build and verify macOS arm64
+        id: build_macos_arm
+        if: matrix.target == 'macos-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]] || { echo 'Expected native arm64 runner.' >&2; exit 1; }
+          bash build-native.sh
+          printf 'Git commit: %s\n' "$GITHUB_SHA" >> dist/macos-arm64/BUILD-INFO.txt
+
+      - name: Build and verify macOS x86-64
+        id: build_macos_intel
+        if: matrix.target == 'macos-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]] || { echo 'Expected native x86-64 runner.' >&2; exit 1; }
+          bash build-native.sh
+          printf 'Git commit: %s\n' "$GITHUB_SHA" >> dist/macos-x86_64/BUILD-INFO.txt
+
+      - name: Set up MSYS2 UCRT64
+        if: matrix.target == 'windows-x86_64'
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            make
+            unzip
+            file
+            diffutils
+
+      - name: Build and verify Windows x86-64 in UCRT64
+        id: build_windows
+        if: matrix.target == 'windows-x86_64'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 ]] || { echo 'Expected native x86-64 runner.' >&2; exit 1; }
+          bash build-native.sh
+          printf 'Git commit: %s\n' "$GITHUB_SHA" >> dist/windows-x86_64/BUILD-INFO.txt
+
+      - name: Verify Windows binaries in ordinary PowerShell
+        id: test_windows_powershell
+        if: matrix.target == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $PWD 'dist/windows-x86_64'
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '(?i)[\\/](msys64|ucrt64|mingw64|mingw32)[\\/]' }) -join ';'
+          $testDir = Join-Path $env:RUNNER_TEMP 'nbis-powershell-smoke'
+          New-Item -ItemType Directory -Path $testDir -ErrorAction Stop | Out-Null
+          Push-Location $testDir
+          try {
+            [byte[]]$pixels = New-Object byte[] (512*512)
+            for ($y = 0; $y -lt 512; $y++) {
+              for ($x = 0; $x -lt 512; $x++) {
+                $pixels[$y*512+$x] = [byte][math]::Floor(128+80*[math]::Sin($x*0.55+10*[math]::Sin($y*0.015)))
+              }
+            }
+            [IO.File]::WriteAllBytes((Join-Path $testDir 'test.raw'), $pixels)
+            & (Join-Path $bin 'cwsq.exe') 0.75 wsq test.raw -raw_in '512,512,8,500'
+            if ($LASTEXITCODE -ne 0) { throw "cwsq.exe exited with $LASTEXITCODE" }
+            if (-not (Test-Path 'test.wsq') -or (Get-Item 'test.wsq').Length -eq 0) { throw 'cwsq.exe did not create a nonempty test.wsq' }
+            & (Join-Path $bin 'dwsq.exe') decoded test.wsq -raw_out
+            if ($LASTEXITCODE -ne 0) { throw "dwsq.exe exited with $LASTEXITCODE" }
+            if ((Get-Item 'test.decoded').Length -ne 262144) { throw 'Decoded RAW size mismatch' }
+            $metadata = Get-Content 'test.ncm'
+            foreach ($line in @('PIX_WIDTH 512','PIX_HEIGHT 512','PIX_DEPTH 8','PPI 500','LOSSY 1','COLORSPACE GRAY')) {
+              if ($metadata -notcontains $line) { throw "Missing NISTCOM metadata: $line" }
+            }
+            'PASS: PowerShell RAW -> WSQ -> RAW and NISTCOM checks.' |
+              Set-Content (Join-Path $bin 'TEST-RESULT-POWERSHELL.txt')
+          } finally {
+            Pop-Location
+          }
+
+      - name: Summarize result
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## NBIS WSQ: ${{ matrix.target }}"
+            echo
+            echo "- Result: ${{ job.status }}"
+            echo "- Source: NIST NBIS 5.0.0; SHA-256 verification is required before build"
+            echo "- Build commit: $GITHUB_SHA"
+            if [[ '${{ matrix.target }}' == windows-x86_64 ]]; then
+              echo "- Archive download and SHA-256: ${{ steps.source_windows.outcome }}"
+              echo "- UCRT64 build, format, dependencies, and smoke test: ${{ steps.build_windows.outcome }}"
+              echo "- Ordinary PowerShell roundtrip: ${{ steps.test_windows_powershell.outcome }}"
+            else
+              echo "- Archive download and SHA-256: ${{ steps.source_unix.outcome }}"
+              if [[ '${{ matrix.target }}' == linux-x86_64 ]]; then
+                echo "- Docker build, format, dependencies, and smoke test: ${{ steps.build_linux.outcome }}"
+              elif [[ '${{ matrix.target }}' == macos-arm64 ]]; then
+                echo "- Native build, format, dependencies, and smoke test: ${{ steps.build_macos_arm.outcome }}"
+              else
+                echo "- Native build, format, dependencies, and smoke test: ${{ steps.build_macos_intel.outcome }}"
+              fi
+            fi
+            echo '- Binary release and artifact upload: disabled'
+          } >> "$GITHUB_STEP_SUMMARY"

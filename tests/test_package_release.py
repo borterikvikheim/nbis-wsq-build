@@ -1,0 +1,251 @@
+"""Package checks that do not need NBIS binaries or a compiler."""
+
+from pathlib import Path
+import hashlib
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import package_release as pack
+import review_binary
+
+COMMIT = "a" * 40
+
+
+def fake_binary(target):
+    if target.startswith("linux-"):
+        data = bytearray(64)
+        data[:6] = b"\x7fELF\x02\x01"
+        data[18:20] = (62).to_bytes(2, "little")
+    elif target.startswith("macos-"):
+        data = bytearray(64)
+        data[:4] = b"\xcf\xfa\xed\xfe"
+        cpu = 0x0100000C if target == "macos-arm64" else 0x01000007
+        data[4:8] = cpu.to_bytes(4, "little")
+    else:
+        data = bytearray(128)
+        data[:2] = b"MZ"
+        data[0x3C:0x40] = (64).to_bytes(4, "little")
+        data[64:68] = b"PE\0\0"
+        data[68:70] = (0x8664).to_bytes(2, "little")
+        data[88:90] = (0x20B).to_bytes(2, "little")
+    return bytes(data)
+
+
+def make_target(root, target):
+    folder = root / target
+    folder.mkdir()
+    suffix = ".exe" if target.startswith("windows-") else ""
+    lines = []
+    for tool in ("cwsq", "dwsq"):
+        name = f"{tool}{suffix}"
+        data = fake_binary(target)
+        (folder / name).write_bytes(data)
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+    (folder / "SHA256SUMS").write_text("".join(lines))
+    (folder / "BUILD-INFO.txt").write_text(
+        f"NBIS version: 5.0.0\nSource SHA-256: {pack.SOURCE_SHA256}\n"
+        f"Target: {target}\nUTC: 2026-12-29T12:00:00Z\n"
+        f"gcc (Test compiler) 1.0\nGNU Make 4.3\nGit commit: {COMMIT}\n"
+    )
+    if target.startswith("linux-"):
+        desc = "ELF 64-bit LSB executable, x86-64"
+        dep = "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x123)\nGLIBC_2.17\n"
+    elif target.startswith("macos-"):
+        desc = "Mach-O 64-bit arm64 executable" if target == "macos-arm64" else "Mach-O 64-bit x86_64 executable"
+        dep = "/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\nminos 11.0\n"
+    else:
+        desc = "PE32+ executable (console) x86-64"
+        dep = "DLL Name: KERNEL32.dll\nDLL Name: ucrtbase.dll\n"
+    (folder / "DEPENDENCIES.txt").write_text(
+        f"cwsq: {desc}\n{dep}dwsq: {desc}\n{dep}"
+    )
+    (folder / "TEST-RESULT.txt").write_text("PASS: RAW -> WSQ -> RAW; dimensions verified.\n")
+    (folder / "SYMBOL-REVIEW.txt").write_text(
+        f"Target: {target}\n"
+        "cwsq: MITRE cropcoeff symbols: not present\n"
+        "cwsq: runtime imports: system library\n"
+        "dwsq: MITRE cropcoeff symbols: not present\n"
+        "dwsq: runtime imports: system library\n"
+        "PASS: static symbols, MITRE status, and runtime dependencies reviewed\n"
+    )
+    (folder / "build-rules.diff").write_text(
+        "--- rules.mak.bak\n+++ rules.mak\n-CFLAGS := -O2\n+CFLAGS := -O2 -fcommon\n"
+    )
+    if suffix:
+        (folder / pack.WINDOWS_REPORT).write_text(
+            "PASS: PowerShell RAW -> WSQ -> RAW and NISTCOM checks.\n"
+        )
+    return folder
+
+
+class PackageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "inputs"
+        self.root.mkdir()
+        for target in pack.TARGETS:
+            make_target(self.root, target)
+        self.output = Path(self.temp.name) / "candidates"
+
+    def invoke(self, *extra):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/package_release.py"),
+             "--input-root", str(self.root), "--output-dir", str(self.output),
+             "--kit-version", "0.1.0", "--commit", COMMIT, *extra],
+            text=True, capture_output=True,
+        )
+
+    def test_four_archives_are_allowlisted_and_executable_modes_survive(self):
+        (self.root / "source.zip").write_bytes(b"must not be packaged")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = sorted(p for p in self.output.iterdir() if p.suffix in (".gz", ".zip"))
+        self.assertEqual(len(archives), 4)
+        checksum_text = (self.output / "SHA256SUMS.txt").read_text()
+        for archive in archives:
+            self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest(), checksum_text)
+            if archive.suffix == ".gz":
+                with tarfile.open(archive, "r:gz") as tar:
+                    members = tar.getmembers()
+                    self.assertEqual(len(members), 11)
+                    self.assertFalse(any("source.zip" in member.name for member in members))
+                    self.assertEqual({m.mode for m in members if m.name.endswith(("/cwsq", "/dwsq"))}, {0o755})
+            else:
+                with zipfile.ZipFile(archive) as z:
+                    self.assertEqual(len(z.namelist()), 12)
+                    self.assertTrue(any(n.endswith("TEST-RESULT-POWERSHELL.txt") for n in z.namelist()))
+        self.assertIn("0.1.0", archives[0].name)
+        self.assertIn("5.0.0", archives[0].name)
+
+    def test_rejects_commit_mismatch_without_partial_output(self):
+        path = self.root / "macos-arm64" / "BUILD-INFO.txt"
+        path.write_text(path.read_text().replace(COMMIT, "b" * 40))
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Git commit", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_sensitive_paths_and_wrong_binary_format(self):
+        report = self.root / "linux-x86_64" / "TEST-RESULT.txt"
+        report.write_text(report.read_text() + "/Users/example/private/build\n")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertFalse(self.output.exists())
+        report.write_text("PASS: RAW -> WSQ -> RAW\n")
+        (self.root / "linux-x86_64" / "cwsq").write_bytes(fake_binary("macos-arm64"))
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_never_overwrites_existing_candidate_directory(self):
+        self.output.mkdir()
+        marker = self.output / "keep.txt"
+        marker.write_text("keep")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.assertEqual(marker.read_text(), "keep")
+
+    def test_one_target_package_has_ci_provenance(self):
+        result = self.invoke("--target", "macos-arm64", "--run-id", "12345", "--run-attempt", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = list(self.output.glob("*.tar.gz"))
+        self.assertEqual(len(archives), 1)
+        with tarfile.open(archives[0], "r:gz") as tar:
+            info = next(member for member in tar.getmembers() if member.name.endswith("/BUILD-INFO.txt"))
+            text = tar.extractfile(info).read().decode()
+            self.assertIn("Workflow run: 12345", text)
+            self.assertIn("Run attempt: 2", text)
+
+    def test_combines_four_separate_ci_runs_without_rebuilding(self):
+        artifact_root = Path(self.temp.name) / "artifacts"
+        artifact_root.mkdir()
+        for index, target in enumerate(pack.TARGETS, 1):
+            name = f"nbis-wsq-{target}-{COMMIT}-{100 + index}-1"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/package_release.py"),
+                 "--input-root", str(self.root), "--output-dir", str(artifact_root / name),
+                 "--kit-version", "0.1.0", "--commit", COMMIT, "--target", target,
+                 "--run-id", str(100 + index), "--run-attempt", "1"],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        command = [sys.executable, str(ROOT / "scripts/validate_release_set.py"),
+                   "--artifacts-dir", str(artifact_root), "--kit-version", "0.1.0",
+                   "--commit", COMMIT]
+        check = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(check.stdout.count("run 10"), 4)
+        first = next(artifact_root.glob("*linux-x86_64*/*.tar.gz"))
+        first.write_bytes(first.read_bytes() + b"tampered")
+        check = subprocess.run(command, text=True, capture_output=True)
+        self.assertNotEqual(check.returncode, 0)
+        self.assertIn("Archive SHA-256 mismatch", check.stderr)
+
+    def test_combined_check_rejects_mixed_build_kit_versions(self):
+        artifact_root = Path(self.temp.name) / "mixed"
+        artifact_root.mkdir()
+        for index, target in enumerate(pack.TARGETS, 1):
+            version = "0.1.1" if target == "macos-arm64" else "0.1.0"
+            name = f"nbis-wsq-{target}-{COMMIT}-{200 + index}-1"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/package_release.py"),
+                 "--input-root", str(self.root), "--output-dir", str(artifact_root / name),
+                 "--kit-version", version, "--commit", COMMIT, "--target", target,
+                 "--run-id", str(200 + index), "--run-attempt", "1"],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/validate_release_set.py"),
+             "--artifacts-dir", str(artifact_root), "--kit-version", "0.1.0",
+             "--commit", COMMIT], text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_local_alternative_combines_without_ci_run_ids(self):
+        artifact_root = Path(self.temp.name) / "local-artifacts"
+        artifact_root.mkdir()
+        for target in pack.TARGETS:
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/package_release.py"),
+                 "--input-root", str(self.root), "--output-dir", str(artifact_root / f"local-{target}"),
+                 "--kit-version", "0.1.0", "--commit", COMMIT, "--target", target],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        command = [sys.executable, str(ROOT / "scripts/validate_release_set.py"),
+                   "--artifacts-dir", str(artifact_root), "--kit-version", "0.1.0",
+                   "--commit", COMMIT]
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+        self.assertEqual(subprocess.run([*command, "--allow-local"], capture_output=True).returncode, 0)
+
+    def test_binary_review_records_mitre_and_rejects_non_system_runtime(self):
+        folder = self.root / "linux-x86_64"
+
+        def inspected(*args):
+            if "-t" in args:
+                return "0000 g F .text wsq_encode_mem\n0001 g F .text wsq_cropcoeff_mem\n"
+            return "NEEDED libc.so.6\nNEEDED libm.so.6\n"
+
+        with patch.object(review_binary, "command", side_effect=inspected):
+            report = review_binary.review(folder, "linux-x86_64")
+        self.assertIn("MITRE cropcoeff symbols: wsq_cropcoeff_mem", report)
+        self.assertIn("PASS: static symbols", report)
+
+        def unsafe(*args):
+            if "-t" in args:
+                return "0000 g F .text wsq_encode_mem\n"
+            return "NEEDED libvendor.so\n"
+
+        with patch.object(review_binary, "command", side_effect=unsafe):
+            with self.assertRaises(pack.PackageError):
+                review_binary.review(folder, "linux-x86_64")
+
+
+if __name__ == "__main__":
+    unittest.main()

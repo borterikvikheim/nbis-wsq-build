@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nbis-wsq-build-${{ github.ref }}
+  group: nbis-wsq-build-${{ github.ref }}-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
@@ -55,7 +55,7 @@ jobs:
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     steps:
       - name: Check out build scripts
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node.js 24)
         with:
           persist-credentials: false
 
@@ -89,6 +89,11 @@ jobs:
           if ($actual -ne $expected) { throw "NBIS archive SHA-256 mismatch: $actual" }
           Write-Output 'NBIS archive SHA-256 verified.'
 
+      - name: Verify complete NIST and MITRE notices
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/verify_notices.py --archive source/nbis_v5_0_0.zip
+
       - name: Build and verify Linux x86-64
         id: build_linux
         if: matrix.target == 'linux-x86_64'
@@ -121,17 +126,23 @@ jobs:
 
       - name: Set up MSYS2 UCRT64
         if: matrix.target == 'windows-x86_64'
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0 (Node.js 24)
         with:
           msystem: UCRT64
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-python
             make
             unzip
             file
             diffutils
+
+      - name: Verify complete NIST and MITRE notices (Windows)
+        if: matrix.target == 'windows-x86_64'
+        shell: msys2 {0}
+        run: python scripts/verify_notices.py --archive source/nbis_v5_0_0.zip
 
       - name: Build and verify Windows x86-64 in UCRT64
         id: build_windows
@@ -148,35 +159,63 @@ jobs:
         if: matrix.target == 'windows-x86_64'
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $bin = Join-Path $PWD 'dist/windows-x86_64'
-          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch '(?i)[\\/](msys64|ucrt64|mingw64|mingw32)[\\/]' }) -join ';'
-          $testDir = Join-Path $env:RUNNER_TEMP 'nbis-powershell-smoke'
-          New-Item -ItemType Directory -Path $testDir -ErrorAction Stop | Out-Null
-          Push-Location $testDir
-          try {
-            [byte[]]$pixels = New-Object byte[] (512*512)
-            for ($y = 0; $y -lt 512; $y++) {
-              for ($x = 0; $x -lt 512; $x++) {
-                $pixels[$y*512+$x] = [byte][math]::Floor(128+80*[math]::Sin($x*0.55+10*[math]::Sin($y*0.015)))
-              }
-            }
-            [IO.File]::WriteAllBytes((Join-Path $testDir 'test.raw'), $pixels)
-            & (Join-Path $bin 'cwsq.exe') 0.75 wsq test.raw -raw_in '512,512,8,500'
-            if ($LASTEXITCODE -ne 0) { throw "cwsq.exe exited with $LASTEXITCODE" }
-            if (-not (Test-Path 'test.wsq') -or (Get-Item 'test.wsq').Length -eq 0) { throw 'cwsq.exe did not create a nonempty test.wsq' }
-            & (Join-Path $bin 'dwsq.exe') decoded test.wsq -raw_out
-            if ($LASTEXITCODE -ne 0) { throw "dwsq.exe exited with $LASTEXITCODE" }
-            if ((Get-Item 'test.decoded').Length -ne 262144) { throw 'Decoded RAW size mismatch' }
-            $metadata = Get-Content 'test.ncm'
-            foreach ($line in @('PIX_WIDTH 512','PIX_HEIGHT 512','PIX_DEPTH 8','PPI 500','LOSSY 1','COLORSPACE GRAY')) {
-              if ($metadata -notcontains $line) { throw "Missing NISTCOM metadata: $line" }
-            }
-            'PASS: PowerShell RAW -> WSQ -> RAW and NISTCOM checks.' |
-              Set-Content (Join-Path $bin 'TEST-RESULT-POWERSHELL.txt')
-          } finally {
-            Pop-Location
-          }
+          ./verify-wsq-powershell.ps1 -BinDir 'dist/windows-x86_64' -Report 'dist/windows-x86_64/TEST-RESULT-POWERSHELL.txt'
+
+      - name: Inspect static symbols, MITRE status, and runtime dependencies
+        id: review_unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python3 scripts/review_binary.py --target '${{ matrix.target }}' \
+            --input-dir 'dist/${{ matrix.target }}' \
+            --output 'dist/${{ matrix.target }}/SYMBOL-REVIEW.txt'
+
+      - name: Inspect Windows symbols and runtime dependencies
+        id: review_windows
+        if: matrix.target == 'windows-x86_64'
+        shell: msys2 {0}
+        run: |
+          python scripts/review_binary.py --target windows-x86_64 \
+            --input-dir dist/windows-x86_64 \
+            --output dist/windows-x86_64/SYMBOL-REVIEW.txt
+
+      - name: Package and validate this platform
+        id: package_unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package_release.py --input-root dist \
+            --target '${{ matrix.target }}' \
+            --output-dir 'release-candidates/${{ matrix.target }}' \
+            --kit-version "$(cat BUILD-KIT-VERSION)" --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          cat 'release-candidates/${{ matrix.target }}/SHA256SUMS.txt'
+
+      - name: Package and validate Windows
+        id: package_windows
+        if: matrix.target == 'windows-x86_64'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python scripts/package_release.py --input-root dist \
+            --target windows-x86_64 \
+            --output-dir release-candidates/windows-x86_64 \
+            --kit-version "$(cat BUILD-KIT-VERSION)" --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          cat release-candidates/windows-x86_64/SHA256SUMS.txt
+
+      # Intentionally disabled. Enable only after explicit maintainer approval of
+      # the rights review; the repository is public, so Actions artifacts are accessible.
+      - name: Upload approved release candidate
+        if: ${{ false }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node.js 24)
+        with:
+          name: nbis-wsq-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-candidates/${{ matrix.target }}/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
 
       - name: Summarize result
         if: always()
@@ -188,10 +227,13 @@ jobs:
             echo "- Result: ${{ job.status }}"
             echo "- Source: NIST NBIS 5.0.0; SHA-256 verification is required before build"
             echo "- Build commit: $GITHUB_SHA"
+            echo "- Workflow run / attempt: $GITHUB_RUN_ID / $GITHUB_RUN_ATTEMPT"
             if [[ '${{ matrix.target }}' == windows-x86_64 ]]; then
               echo "- Archive download and SHA-256: ${{ steps.source_windows.outcome }}"
               echo "- UCRT64 build, format, dependencies, and smoke test: ${{ steps.build_windows.outcome }}"
               echo "- Ordinary PowerShell roundtrip: ${{ steps.test_windows_powershell.outcome }}"
+              echo "- Binary inspection: ${{ steps.review_windows.outcome }}"
+              echo "- Package validation: ${{ steps.package_windows.outcome }}"
             else
               echo "- Archive download and SHA-256: ${{ steps.source_unix.outcome }}"
               if [[ '${{ matrix.target }}' == linux-x86_64 ]]; then
@@ -201,6 +243,15 @@ jobs:
               else
                 echo "- Native build, format, dependencies, and smoke test: ${{ steps.build_macos_intel.outcome }}"
               fi
+              echo "- Binary inspection: ${{ steps.review_unix.outcome }}"
+              echo "- Package validation: ${{ steps.package_unix.outcome }}"
             fi
-            echo '- Binary release and artifact upload: disabled'
+            if [[ -f 'dist/${{ matrix.target }}/SYMBOL-REVIEW.txt' ]]; then
+              echo
+              echo '### Binary inspection'
+              echo '```text'
+              cat 'dist/${{ matrix.target }}/SYMBOL-REVIEW.txt'
+              echo '```'
+            fi
+            echo '- Binary artifact upload and release: disabled pending rights approval'
           } >> "$GITHUB_STEP_SUMMARY"

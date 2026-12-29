@@ -6,19 +6,26 @@ Build NIST NBIS 5.0.0 command-line tools `cwsq` and `dwsq` from the original sou
 
 | Target | Environment | Status |
 | --- | --- | --- |
-| Linux x86-64 | Docker with Debian 12, or native Linux | A manual Debian 12 build was verified on 2026-12-27. The GitHub workflow has not been run. |
-| macOS arm64 and x86-64 | Mac with Apple Command Line Tools | Workflow implemented but not run; each architecture needs a native build and test. |
-| Windows x86-64 | MSYS2 UCRT64 with MinGW-w64 | Workflow implemented but not run; native and ordinary PowerShell tests are pending. |
+| Linux x86-64 | Docker with Debian 12, or native Linux | Individual GitHub Actions build passed on 2026-12-29. |
+| macOS arm64 | Mac with Apple Command Line Tools | Individual native GitHub Actions build passed on 2026-12-29. |
+| macOS x86-64 | Intel Mac with Apple Command Line Tools | Individual native GitHub Actions build passed on 2026-12-29. |
+| Windows x86-64 | MSYS2 UCRT64 with MinGW-w64 | Individual GitHub Actions build and ordinary PowerShell test passed on 2026-12-29. |
 
 The scripts validate the archive, build the tools, check their format and dependencies, and run a synthetic RAW-to-WSQ-to-RAW smoke test. A successful smoke test does not establish full WSQ conformance or suitability for real biometric images. The build procedure is repeatable, but generated binaries are not guaranteed to be byte-for-byte identical: Debian packages and native toolchains can change.
 
+All four individual workflow runs above passed at commit `eb97921579cedb056f51e12802bf90aec0c1d4dd`. Combined matrix run #5 passed for Linux and Windows. Its two macOS jobs were cancelled before compilation because of GitHub runner allocation problems; those cancellations are not compiler failures and do not invalidate the separate successful macOS runs. Re-run cancelled jobs when runners are available. A later compiler failure must be diagnosed from its own compilation log.
+
 ## Manual GitHub Actions builds
 
-The [Build NBIS WSQ tools](.github/workflows/build-nbis.yml) workflow is implemented for manual use only. After the workflow is committed to the repository's default branch, open **Actions → Build NBIS WSQ tools → Run workflow**, choose `all` or one of `linux-x86_64`, `macos-arm64`, `macos-x86_64`, and `windows-x86_64`, then start the run. `all` is the default. The four builds are independent: one failure does not cancel the others. Concurrency allows one running and one pending workflow run per branch; a newer pending run may replace an older pending run.
+The [Build NBIS WSQ tools](.github/workflows/build-nbis.yml) workflow is implemented for manual use only. After the workflow is committed to the repository's default branch, open **Actions → Build NBIS WSQ tools → Run workflow**, choose `all` or one of `linux-x86_64`, `macos-arm64`, `macos-x86_64`, and `windows-x86_64`, then start the run. `all` is the default. The four builds are independent: one failure does not cancel the others. Concurrency allows one running and one pending workflow run for each branch and selected target; a newer pending run with the same selection may replace an older pending run.
 
-Each job downloads the original archive from the documented NIST address and verifies the pinned SHA-256 before building. Linux reuses `build-linux.sh` and the pinned Debian 12 Dockerfile. macOS and Windows reuse `build-native.sh`; the Windows job additionally runs the tools from ordinary PowerShell with MSYS2 and MinGW paths removed. The scripts produce binaries, checksums, build metadata, dependency reports, test results, a generated-rules diff, and logs in `dist/` on the runner. CI appends the Git commit to `BUILD-INFO.txt`. The workflow uploads no artifacts and publishes no binaries, source archive, or Docker image. Runner files are temporary; inspect the job logs and the **Job Summary** for the result of each platform.
+Each job downloads the original archive from the documented NIST address and verifies the pinned SHA-256 and archived notices before building. Linux reuses `build-linux.sh` and the pinned Debian 12 Dockerfile. macOS and Windows reuse `build-native.sh`; the Windows job additionally runs the tools from ordinary PowerShell with MSYS2 and MinGW paths removed. CI appends the Git commit to `BUILD-INFO.txt`, inspects static symbols and runtime imports, records MITRE component status, and creates and validates one release candidate on that runner. The job log and **Job Summary** show inspection and package results. Binary artifact upload is prepared but explicitly disabled pending maintainer approval of rights; runner files are temporary until upload is enabled in a reviewed workflow change. No release is published by CI.
 
-For a failed job, identify the first failed step and read its log. A download or digest failure means no build was attempted. A compilation failure may leave a temporary directory on that runner, but it is lost when the job ends; reproduce locally using the commands below to inspect retained files. A format, dependency, or smoke-test failure needs investigation before using that platform's binaries. A green job shows only that the scripted checks passed on that runner; it is not a release approval. This workflow has not yet been verified by a GitHub Actions run. For the first runs, select Linux, then macOS arm64, macOS x86-64, Windows x86-64, and finally `all` after platform-specific issues are addressed.
+For a failed job, identify the first failed step and read its log. A download, digest, or notice failure means no build was attempted. A compilation failure may leave a temporary directory on that runner, but it is lost when the job ends; reproduce locally using the commands below to inspect retained files. A runner allocation cancellation before compilation should be rerun without changing compiler flags. A format, dependency, symbol, smoke-test, or package failure needs investigation before using that platform's binaries. A green job shows only that the scripted checks passed on that runner; it is not a release approval. The new CI packaging and binary inspection steps have not yet been exercised by a GitHub Actions run; the packer and four-package validator have been tested locally with synthetic binaries.
+
+For local Windows verification, run `verify-wsq-powershell.ps1` from ordinary PowerShell after the UCRT64 build, passing the binary directory and a report path. The script removes MSYS2 and MinGW directories from `PATH` before its roundtrip test.
+
+See [RELEASE.md](RELEASE.md) for the CI-first candidate process, collection from separate successful workflow runs, and the manual publication gate. [BUILD-KIT-VERSION](BUILD-KIT-VERSION) identifies the build kit separately from NBIS 5.0.0. Each platform package is a Linux or macOS `.tar.gz` or a Windows `.zip`, with a SHA-256 for the finished archive. The four-package validator checks a collected release set without rebuilding. Local building remains an alternative.
 
 ## Obtain the source archive
 
@@ -77,7 +84,7 @@ cd /c/dev/nbis-wsq-build
 bash build-native.sh
 ```
 
-Output goes to `dist/windows-x86_64/`. The script uses NIST's `--MSYS --STDLIBS --64` setup options and converts the installation path with `cygpath`. MSYS2 UCRT64 is newer than the environment described by NIST's `INSTALL_WINDOWS.txt`, so compatibility remains unverified. The dependency check rejects `msys-2.0.dll` and `cygwin1.dll`. Review `DEPENDENCIES.txt` for other DLLs and run both executables in ordinary PowerShell, preferably in a clean Windows environment without MSYS2 on `PATH`.
+Output goes to `dist/windows-x86_64/`. The script uses NIST's `--MSYS --STDLIBS --64` setup options and converts the installation path with `cygpath`. MSYS2 UCRT64 is newer than the environment described by NIST's `INSTALL_WINDOWS.txt`; the individual GitHub Actions run passed, while compatibility with other Windows installations still needs testing. The dependency check rejects `msys-2.0.dll` and `cygwin1.dll`. Review `DEPENDENCIES.txt` for other DLLs and run both executables in ordinary PowerShell, preferably in a clean Windows environment without MSYS2 on `PATH`.
 
 ## Verify and inspect output
 
@@ -114,4 +121,4 @@ Before distributing binaries, verify their checksums after transfer and test on 
 - [GCC 10 porting notes](https://gcc.gnu.org/gcc-10/porting_to.html)
 - [MSYS2 environments](https://www.msys2.org/docs/environments/)
 
-[LICENSE](LICENSE) covers this repository's original scripts, workflow, Dockerfile, and documentation. NBIS source and binaries are outside that MIT license; see [NBIS-NOTICE.md](NBIS-NOTICE.md). The source archive and build outputs must not be committed to this repository. Before distributing NBIS binaries, inspect notices in the exact archive and any bundled third-party components.
+[LICENSE](LICENSE) covers this repository's original scripts, workflow, Dockerfile, and documentation. NBIS source and binaries are outside that MIT license; see the [completed source-level review and open release checks](NBIS-NOTICE.md). Full relevant archived notices are preserved in `notices/`. The source archive and build outputs must not be committed to this repository. Public binary distribution remains gated on the outstanding rights and binary review.

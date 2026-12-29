@@ -11,6 +11,11 @@ Rel_5.0.0/
 
 # Build outputs and temporary files
 /dist/
+/release-input/
+/release-candidates/
+/release-artifacts/
+/release-manifest.txt
+/release-SHA256SUMS.txt
 build/
 out/
 tmp/
@@ -31,6 +36,7 @@ BUILD-INFO.txt
 DEPENDENCIES.txt
 TEST-RESULT.txt
 TEST-RESULT-POWERSHELL.txt
+SYMBOL-REVIEW.txt
 build-rules.diff
 *.log
 *.tmp
@@ -53,3 +59,5 @@ build-rules.diff
 *.pem
 *.key
 *.p12
+__pycache__/
+*.pyc

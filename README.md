@@ -96,7 +96,7 @@ bash verify-wsq.sh dist/linux-x86_64
 
 The test generates a deterministic 512 × 512 grayscale RAW image, encodes it at 0.75 bitrate, decodes it, and checks decoded size and NISTCOM width, height, bit depth, PPI, lossy flag, and color space. Decoded bytes need not equal the original because WSQ is lossy.
 
-Each successful build exports `cwsq` and `dwsq` (with `.exe` on Windows), `SHA256SUMS`, `BUILD-INFO.txt`, `DEPENDENCIES.txt`, `TEST-RESULT.txt`, `build-rules.diff`, and `setup.log`, `config.log`, `compile.log`, and `install.log`. `BUILD-INFO.txt` records source digest, target, toolchain, and build time. Build logs and metadata can contain local paths or host details; review them before sharing. Use a new empty output directory for each build.
+Each successful build exports `cwsq` and `dwsq` (with `.exe` on Windows), `SHA256SUMS`, `BUILD-INFO.txt`, `DEPENDENCIES.txt`, `TEST-RESULT.txt`, `build-rules.diff`, and `setup.log`, `config.log`, `compile.log`, and `install.log`. `BUILD-INFO.txt` records the source digest, build platform, compiler target triplet, toolchain, and build time. Build logs and metadata can contain local paths or host details; review them before sharing. Use a new empty output directory for each build.
 
 Before distributing binaries, verify their checksums after transfer and test on the actual target system without the build tools. Test known WSQ samples and additional RAW images. For cross-platform use, test that each platform can decode files produced by the others and compare metadata and pixel output with suitable tolerances.
 

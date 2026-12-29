@@ -9,7 +9,7 @@ import zipfile
 
 from package_release import (COMMON, PackageError, SOURCE_SHA256, TARGETS,
                              WINDOWS_REPORT, clean_text, read_file, sha256,
-                             validate_binary)
+                             validate_binary, validate_compiler_target)
 
 PACKAGE_FILES = {"README.txt", "NIST-NOTICE.txt", "THIRD-PARTY-NOTICES.txt", *COMMON}
 MAX_MEMBER_SIZE = 20_000_000
@@ -80,13 +80,15 @@ def verify_artifact(folder: Path, target: str, commit: str, kit_version: str,
     info = fields(package["BUILD-INFO.txt"])
     expected_info = {"NBIS version": "5.0.0", "Build kit version": kit_version,
                      "Source SHA-256": SOURCE_SHA256, "Git commit": commit,
-                     "Workflow run": run_id, "Run attempt": run_attempt, "Target": target}
+                     "Workflow run": run_id, "Run attempt": run_attempt,
+                     "Build platform": target}
     for key, value in expected_info.items():
         if info.get(key) != value:
             raise PackageError(f"Incorrect {key} in {archive_name}")
-    for key in ("Architecture", "Build UTC", "Compiler", "Make"):
+    for key in ("Architecture", "Build UTC", "Compiler", "Make", "Compiler target"):
         if not info.get(key):
             raise PackageError(f"Missing {key} in {archive_name}")
+    validate_compiler_target(info["Compiler target"], target)
     suffix = ".exe" if target.startswith("windows-") else ""
     binaries = (f"cwsq{suffix}", f"dwsq{suffix}")
     sums = package["SHA256SUMS"].decode("ascii").splitlines()

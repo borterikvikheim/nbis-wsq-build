@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import package_release as pack
 import review_binary
+import validate_release_set
 
 COMMIT = "a" * 40
 
@@ -49,10 +50,19 @@ def make_target(root, target):
         (folder / name).write_bytes(data)
         lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
     (folder / "SHA256SUMS").write_text("".join(lines))
+    compiler_target = {
+        "linux-x86_64": "x86_64-linux-gnu",
+        "macos-arm64": "arm64-apple-darwin24.0.0",
+        "macos-x86_64": "x86_64-apple-darwin24.0.0",
+        "windows-x86_64": "x86_64-w64-mingw32",
+    }[target]
+    compiler_version = ("Apple clang version 16.0.0 (clang-1600.0.26.4)" if target.startswith("macos-")
+                        else "gcc (Test compiler) 14.2.0")
     (folder / "BUILD-INFO.txt").write_text(
         f"NBIS version: 5.0.0\nSource SHA-256: {pack.SOURCE_SHA256}\n"
-        f"Target: {target}\nUTC: 2026-12-29T12:00:00Z\n"
-        f"gcc (Test compiler) 1.0\nGNU Make 4.3\nGit commit: {COMMIT}\n"
+        f"Build platform: {target}\nCompiler target: {compiler_target}\n"
+        f"UTC: 2026-12-29T12:00:00Z\n"
+        f"{compiler_version}\nGNU Make 4.3\nGit commit: {COMMIT}\n"
     )
     if target.startswith("linux-"):
         desc = ("ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), "
@@ -235,6 +245,37 @@ class PackageTests(unittest.TestCase):
             text = tar.extractfile(info).read().decode()
             self.assertIn("Workflow run: 12345", text)
             self.assertIn("Run attempt: 2", text)
+
+    def test_all_platforms_keep_distinct_build_and_compiler_targets(self):
+        compiler_targets = {
+            "linux-x86_64": "x86_64-linux-gnu",
+            "macos-arm64": "arm64-apple-darwin24.0.0",
+            "macos-x86_64": "x86_64-apple-darwin24.0.0",
+            "windows-x86_64": "x86_64-w64-mingw32",
+        }
+        for target in pack.TARGETS:
+            with self.subTest(target=target):
+                raw = (self.root / target / "BUILD-INFO.txt").read_text()
+                packaged = pack.build_info(raw, target, COMMIT, "0.1.0")
+                self.assertIn(f"Build platform: {target}\n", packaged)
+                self.assertIn(f"Compiler target: {compiler_targets[target]}\n", packaged)
+                self.assertNotIn("\nTarget: ", packaged)
+
+    def test_duplicate_and_ambiguous_build_metadata_are_rejected(self):
+        target = "macos-x86_64"
+        raw = (self.root / target / "BUILD-INFO.txt").read_text()
+        for repeated in (f"Build platform: {target}", "Compiler target: x86_64-apple-darwin24.0.0"):
+            with self.subTest(repeated=repeated):
+                with self.assertRaisesRegex(pack.PackageError, "Duplicate BUILD-INFO field"):
+                    pack.build_info(raw + repeated + "\n", target, COMMIT, "0.1.0")
+        with self.assertRaisesRegex(pack.PackageError, "Ambiguous BUILD-INFO field: Target"):
+            pack.build_info(raw + "Target: x86_64-apple-darwin24.0.0\n", target, COMMIT, "0.1.0")
+        with self.assertRaisesRegex(pack.PackageError, "Compiler target architecture does not match"):
+            pack.build_info(raw.replace("x86_64-apple-darwin24.0.0", "arm64-apple-darwin24.0.0"),
+                            target, COMMIT, "0.1.0")
+        packaged = pack.build_info(raw, target, COMMIT, "0.1.0")
+        with self.assertRaisesRegex(pack.PackageError, "Duplicate BUILD-INFO key: Build platform"):
+            validate_release_set.fields((packaged + f"Build platform: {target}\n").encode())
 
     def test_combines_four_separate_ci_runs_without_rebuilding(self):
         artifact_root = Path(self.temp.name) / "artifacts"

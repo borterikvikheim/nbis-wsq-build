@@ -112,23 +112,42 @@ def validate_binary(data: bytes, target: str, name: str) -> None:
         raise PackageError(f"Wrong binary format or architecture: {target}/{name}")
 
 
+def validate_compiler_target(value: str, target: str) -> str:
+    value = clean_text(value, "Compiler target")
+    expected_arch = ("arm64", "aarch64") if target == "macos-arm64" else ("x86_64",)
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+\-]*", value) or
+            not any(value.startswith(f"{arch}-") for arch in expected_arch)):
+        raise PackageError(f"Compiler target architecture does not match {target}")
+    if target.startswith("macos-") and "-apple-" not in value:
+        raise PackageError(f"Compiler target platform does not match {target}")
+    if target.startswith("linux-") and "linux" not in value:
+        raise PackageError(f"Compiler target platform does not match {target}")
+    if target.startswith("windows-") and value != "x86_64-w64-mingw32":
+        raise PackageError(f"Compiler target platform does not match {target}")
+    return value
+
+
 def build_info(raw: str, target: str, commit: str, kit_version: str,
                run_id: str = "local", run_attempt: str = "local") -> str:
     fields = {}
     for line in raw.splitlines():
         if ": " in line:
             key, value = line.split(": ", 1)
-            if key in ("NBIS version", "Source SHA-256", "Target", "UTC", "Git commit"):
+            if key == "Target":
+                raise PackageError("Ambiguous BUILD-INFO field: Target")
+            if key in ("NBIS version", "Source SHA-256", "Build platform",
+                       "Compiler target", "UTC", "Git commit"):
                 if key in fields:
                     raise PackageError(f"Duplicate BUILD-INFO field: {key}")
                 fields[key] = value.strip()
     expected = {"NBIS version": "5.0.0", "Source SHA-256": SOURCE_SHA256,
-                "Target": target, "Git commit": commit}
+                "Build platform": target, "Git commit": commit}
     for key, value in expected.items():
         if fields.get(key) != value:
             raise PackageError(f"BUILD-INFO {key} must equal {value}")
     if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", fields.get("UTC", "")):
         raise PackageError("BUILD-INFO lacks a UTC build timestamp")
+    compiler_target = validate_compiler_target(fields.get("Compiler target", ""), target)
     compiler = next((line.strip() for line in raw.splitlines()
                      if re.search(r"(?:gcc(?:\.exe)?|clang)\s*(?:\(|version)", line, re.I)), None)
     if not compiler:
@@ -141,7 +160,8 @@ def build_info(raw: str, target: str, commit: str, kit_version: str,
     return (f"NBIS version: 5.0.0\nBuild kit version: {kit_version}\n"
             f"Source SHA-256: {SOURCE_SHA256}\nGit commit: {commit}\n"
             f"Workflow run: {run_id}\nRun attempt: {run_attempt}\n"
-            f"Target: {target}\nArchitecture: {target.rsplit('-', 1)[-1]}\n"
+            f"Build platform: {target}\nArchitecture: {target.rsplit('-', 1)[-1]}\n"
+            f"Compiler target: {compiler_target}\n"
             f"Build UTC: {fields['UTC']}\nCompiler: {compiler}\nMake: {make}\n")
 
 

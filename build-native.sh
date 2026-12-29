@@ -51,10 +51,13 @@ esac
 {
   echo "NBIS version: 5.0.0"
   echo "Source SHA-256: $actual"
-  echo "Target: $target"
+  echo "Build platform: $target"
+  echo "Compiler target: $(gcc -dumpmachine)"
   echo "UTC: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   uname -srm
-  gcc --version
+  # Apple clang's gcc --version also prints "Target:"; the explicit field above
+  # records the compiler target for every platform without an ambiguous key.
+  gcc --version | sed '/^[[:space:]]*Target:[[:space:]]/d'
   make --version
   if [[ "$os" == Darwin ]]; then sw_vers -productVersion; fi
   if [[ "$target" == windows-* ]]; then pacman -Q mingw-w64-ucrt-x86_64-gcc make; fi

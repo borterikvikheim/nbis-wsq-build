@@ -55,13 +55,21 @@ def make_target(root, target):
         f"gcc (Test compiler) 1.0\nGNU Make 4.3\nGit commit: {COMMIT}\n"
     )
     if target.startswith("linux-"):
-        desc = "ELF 64-bit LSB executable, x86-64"
-        dep = "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x123)\nGLIBC_2.17\n"
+        desc = ("ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), "
+                "dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, "
+                "for GNU/Linux 3.2.0, not stripped")
+        dep = ("libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x123)\n"
+               "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x456)\n"
+               "/lib64/ld-linux-x86-64.so.2 (0x789)\nGLIBC_2.17\n")
     elif target.startswith("macos-"):
-        desc = "Mach-O 64-bit arm64 executable" if target == "macos-arm64" else "Mach-O 64-bit x86_64 executable"
-        dep = "/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\nminos 11.0\n"
+        desc = ("Mach-O 64-bit arm64 executable" if target == "macos-arm64" else
+                "Mach-O 64-bit x86_64 executable")
+        dep = ("/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1353.0.0)\n"
+               "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation "
+               "(compatibility version 150.0.0, current version 2048.0.0)\n"
+               "minos 11.0\n")
     else:
-        desc = "PE32+ executable (console) x86-64"
+        desc = "PE32+ executable (console) x86-64, for MS Windows, 16 sections"
         dep = "DLL Name: KERNEL32.dll\nDLL Name: ucrtbase.dll\n"
     (folder / "DEPENDENCIES.txt").write_text(
         f"cwsq: {desc}\n{dep}dwsq: {desc}\n{dep}"
@@ -124,6 +132,73 @@ class PackageTests(unittest.TestCase):
                     self.assertTrue(any(n.endswith("TEST-RESULT-POWERSHELL.txt") for n in z.namelist()))
         self.assertIn("0.1.0", archives[0].name)
         self.assertIn("5.0.0", archives[0].name)
+
+    def test_realistic_platform_reports_keep_system_dependency_details(self):
+        for target in pack.TARGETS:
+            with self.subTest(target=target):
+                raw = (self.root / target / "DEPENDENCIES.txt").read_text()
+                normalized = pack.dependencies(raw, target)
+                self.assertIn("cwsq:", normalized)
+                self.assertIn("dwsq:", normalized)
+                if target.startswith("linux-"):
+                    self.assertIn("interpreter ld-linux-x86-64.so.2 (system dir lib64)", normalized)
+                    self.assertIn("libc.so.6", normalized)
+                    self.assertIn("libm.so.6", normalized)
+                    self.assertIn("libc.so.6 => system:lib/x86_64-linux-gnu/libc.so.6", normalized)
+                    self.assertIn("system:lib64/ld-linux-x86-64.so.2", normalized)
+                    self.assertIn("GLIBC_2.17", normalized)
+                    self.assertNotIn("/lib64/", normalized)
+                elif target.startswith("macos-"):
+                    self.assertIn("system:usr/lib/libSystem.B.dylib", normalized)
+                    self.assertIn("system:System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", normalized)
+                    self.assertIn("current version 1353.0.0", normalized)
+                    self.assertIn("11.0", normalized)
+                    self.assertNotIn("/System/Library/", normalized)
+                else:
+                    self.assertIn("KERNEL32.dll", normalized)
+                    self.assertIn("ucrtbase.dll", normalized)
+
+    def test_alternate_system_elf_interpreter_is_accepted(self):
+        raw = (self.root / "linux-x86_64" / "DEPENDENCIES.txt").read_text()
+        raw = raw.replace("interpreter /lib64/ld-linux-x86-64.so.2",
+                          "interpreter /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+        normalized = pack.dependencies(raw, "linux-x86_64")
+        self.assertIn("system dir lib/x86_64-linux-gnu", normalized)
+        self.assertNotIn("/lib/x86_64-linux-gnu/ld-linux", normalized)
+
+    def test_sensitive_binary_and_library_paths_fail_with_safe_specific_errors(self):
+        cases = (
+            ("linux-x86_64", "interpreter /lib64/ld-linux-x86-64.so.2",
+             "interpreter /tmp/build/ld-linux-x86-64.so.2", "ELF interpreter allowlist check failed"),
+            ("linux-x86_64", "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6",
+             "libm.so.6 => /home/runner/work/libm.so.6", "System library path check failed"),
+            ("linux-x86_64", "for GNU/Linux 3.2.0",
+             "for GNU/Linux 3.2.0 /Users/alice/build", "Sensitive path check failed"),
+            ("macos-arm64", "/usr/lib/libSystem.B.dylib",
+             "/opt/homebrew/lib/libSystem.B.dylib", "System library path check failed"),
+            ("macos-x86_64", "/usr/lib/libSystem.B.dylib",
+             "@rpath/libSystem.B.dylib", "System library path check failed"),
+            ("windows-x86_64", "for MS Windows",
+             "for MS Windows C:\\Users\\alice\\build", "Sensitive path check failed"),
+        )
+        for target, old, new, message in cases:
+            with self.subTest(target=target, replacement=new):
+                raw = (self.root / target / "DEPENDENCIES.txt").read_text().replace(old, new, 1)
+                with self.assertRaises(pack.PackageError) as context:
+                    pack.dependencies(raw, target)
+                self.assertIn(message, str(context.exception))
+                self.assertNotIn(new, str(context.exception))
+
+    def test_packaging_error_reports_check_without_sensitive_value(self):
+        report = self.root / "linux-x86_64" / "DEPENDENCIES.txt"
+        report.write_text(report.read_text().replace(
+            "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6",
+            "libm.so.6 => /home/runner/work/libm.so.6", 1))
+        result = self.invoke("--target", "linux-x86_64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("System library path check failed for cwsq", result.stderr)
+        self.assertNotIn("/home/runner/work", result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_rejects_commit_mismatch_without_partial_output(self):
         path = self.root / "macos-arm64" / "BUILD-INFO.txt"

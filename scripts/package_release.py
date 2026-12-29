@@ -19,11 +19,14 @@ TARGETS = ("linux-x86_64", "macos-arm64", "macos-x86_64", "windows-x86_64")
 COMMON = ("SHA256SUMS", "BUILD-INFO.txt", "DEPENDENCIES.txt", "TEST-RESULT.txt",
           "SYMBOL-REVIEW.txt", "build-rules.diff")
 WINDOWS_REPORT = "TEST-RESULT-POWERSHELL.txt"
-SENSITIVE = re.compile(
+SENSITIVE_PATH = re.compile(
     r"(?i)(?:(?<![a-z])[a-z]:[\\/]|(?<![:/\w])/(?:[a-z0-9._~-]+/)+[a-z0-9._~-]+|"
     r"/(?:Users|home|tmp|private|var|opt|srv|runner|workspace|github|msys64)/|"
-    r"[\\/]Users[\\/]|(?:password|secret|token|api[_-]?key)\s*[:=])"
+    r"[\\/]Users[\\/])"
 )
+SENSITIVE_CREDENTIAL = re.compile(r"(?i)(?:password|secret|token|api[_-]?key)\s*[:=]")
+LINUX_LIBRARY_ROOTS = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
+MACOS_LIBRARY_ROOTS = ("/usr/lib/", "/System/Library/")
 
 
 class PackageError(ValueError):
@@ -41,11 +44,43 @@ def read_text(path: Path) -> str:
 
 
 def clean_text(text: str, label: str) -> str:
-    if "\x00" in text or SENSITIVE.search(text):
-        raise PackageError(f"Environment-specific or unsafe content in {label}")
+    if "\x00" in text:
+        raise PackageError(f"NUL-byte check failed in {label}")
+    if SENSITIVE_PATH.search(text):
+        raise PackageError(f"Sensitive path check failed in {label}")
+    if SENSITIVE_CREDENTIAL.search(text):
+        raise PackageError(f"Credential marker check failed in {label}")
     if len(text.encode("utf-8")) > 128_000:
         raise PackageError(f"Unexpectedly large text file: {label}")
     return text
+
+
+def normalize_description(desc: str, target: str, tool: str) -> str:
+    if target.startswith("linux-"):
+        match = re.search(r"\binterpreter\s+(\S+)", desc)
+        if match:
+            interpreter = match.group(1).rstrip(",")
+            try:
+                location = system_library_path(interpreter, LINUX_LIBRARY_ROOTS, tool)
+            except PackageError:
+                raise PackageError(f"ELF interpreter allowlist check failed for {tool}")
+            if location.rsplit("/", 1)[-1] != "ld-linux-x86-64.so.2":
+                raise PackageError(f"ELF interpreter allowlist check failed for {tool}")
+            directory = location.rsplit("/", 1)[0]
+            desc = desc.replace(f"interpreter {interpreter}",
+                                f"interpreter ld-linux-x86-64.so.2 (system dir {directory})", 1)
+    return clean_text(desc, f"{tool} binary description")
+
+
+def system_library_path(path: str, roots: tuple[str, ...], label: str) -> str:
+    if (not path.startswith(roots) or
+            any(part in ("", ".", "..") for part in path[1:].split("/")) or
+            re.search(r"[^A-Za-z0-9_./+\-]", path)):
+        raise PackageError(f"System library path check failed for {label}")
+    name = path.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[A-Za-z0-9_.+\-]+", name):
+        raise PackageError(f"System library name check failed for {label}")
+    return path.lstrip("/")
 
 
 def sha256(data: bytes) -> str:
@@ -113,28 +148,54 @@ def build_info(raw: str, target: str, commit: str, kit_version: str,
 def dependencies(raw: str, target: str) -> str:
     description = {}
     names = set()
+    system_locations = set()
     versions = set()
     minimums = set()
+    current_tool = "dependency report"
     for line in raw.splitlines():
         stripped = line.strip()
         if stripped.startswith(("cwsq: ", "dwsq: ")):
             tool, desc = stripped.split(": ", 1)
-            description[tool] = clean_text(desc, "binary description")
+            current_tool = tool
+            description[tool] = normalize_description(desc, target, tool)
         elif target.startswith("linux-"):
             if "not found" in stripped:
                 raise PackageError("Unresolved Linux dependency")
-            match = re.match(r"([A-Za-z0-9_.+\-]+)\s+=>\s+\S+", stripped)
+            match = re.match(r"([A-Za-z0-9_.+\-]+)\s+=>\s+(\S+)", stripped)
             if match:
+                location = system_library_path(match.group(2), LINUX_LIBRARY_ROOTS, current_tool)
                 names.add(match.group(1))
-            elif stripped.startswith(("linux-vdso", "/lib", "/usr/lib")):
-                names.add(Path(stripped.split()[0]).name)
+                system_locations.add(f"{match.group(1)} => system:{location}")
+                remainder = stripped[match.end():]
+                if SENSITIVE_PATH.search(remainder):
+                    raise PackageError(f"Linux dependency path check failed for {current_tool}")
+            elif stripped.startswith("/") and "(" in stripped:
+                location = system_library_path(stripped.split()[0], LINUX_LIBRARY_ROOTS, current_tool)
+                names.add(location.rsplit("/", 1)[-1])
+                system_locations.add(f"system:{location}")
+                if SENSITIVE_PATH.search(stripped[len(stripped.split()[0]):]):
+                    raise PackageError(f"Linux dependency path check failed for {current_tool}")
+            elif stripped.startswith("linux-vdso"):
+                names.add(stripped.split()[0])
+            elif SENSITIVE_PATH.search(stripped):
+                raise PackageError(f"Linux dependency path check failed for {current_tool}")
             versions.update(re.findall(r"\bGLIBC_[0-9.]+\b", stripped))
         elif target.startswith("macos-"):
-            if stripped.startswith(("/", "@rpath/", "@loader_path/", "@executable_path/")) and "(" in stripped:
-                names.add(stripped.split("(", 1)[0].strip().rsplit("/", 1)[-1])
+            if stripped.endswith(":"):
+                continue  # otool's executable heading can contain a local build path.
+            if stripped.startswith(("/", "@")):
+                if "(" not in stripped or not stripped.endswith(")"):
+                    raise PackageError(f"macOS library record check failed for {current_tool}")
+                path, metadata = stripped.split("(", 1)
+                name = system_library_path(path.strip(), MACOS_LIBRARY_ROOTS, current_tool)
+                metadata = clean_text(metadata[:-1], f"{current_tool} macOS library metadata")
+                names.add(f"system:{name} ({metadata})")
+                continue
             match = re.match(r"(?:minos|version)\s+([0-9.]+)$", stripped)
             if match:
                 minimums.add(match.group(1))
+            elif SENSITIVE_PATH.search(stripped):
+                raise PackageError(f"macOS dependency path check failed for {current_tool}")
         else:
             match = re.search(r"DLL Name:\s*([A-Za-z0-9_.+\-]+)", stripped, re.I)
             if match:
@@ -146,7 +207,7 @@ def dependencies(raw: str, target: str) -> str:
             ("Mach-O", "arm64" if target == "macos-arm64" else "x86_64")
             if target.startswith("macos-") else ("PE32+", "x86-64"))
         if not all(token in desc for token in fmt):
-            raise PackageError(f"Wrong format in DEPENDENCIES.txt: {desc}")
+            raise PackageError(f"Wrong binary format in DEPENDENCIES.txt for {target}")
     if target == "windows-x86_64" and any(
         n.lower() in ("msys-2.0.dll", "cygwin1.dll") for n in names
     ):
@@ -155,6 +216,9 @@ def dependencies(raw: str, target: str) -> str:
     lines += [f"  {tool}: {description[tool]}" for tool in ("cwsq", "dwsq")]
     lines += ["Runtime dependencies (system libraries; not bundled):"]
     lines += [f"  {name}" for name in sorted(names)]
+    if system_locations:
+        lines += ["Resolved Linux system library locations:"]
+        lines += [f"  {location}" for location in sorted(system_locations)]
     if versions:
         lines += ["Required GLIBC symbol versions:"] + [f"  {v}" for v in sorted(versions)]
     if minimums:

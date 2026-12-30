@@ -43,6 +43,14 @@ def read_text(path: Path) -> str:
     return read_file(path).decode("utf-8")
 
 
+def manifest_text(data: bytes, label: str) -> str:
+    """Accept LF or CRLF manifests without changing any hashed payload bytes."""
+    text = data.decode("ascii").replace("\r\n", "\n")
+    if "\r" in text:
+        raise PackageError(f"Unsupported line endings in {label}")
+    return text
+
+
 def clean_text(text: str, label: str) -> str:
     if "\x00" in text:
         raise PackageError(f"NUL-byte check failed in {label}")
@@ -275,7 +283,7 @@ def assemble(root: Path, target: str, commit: str, kit_version: str, notices: Pa
     data = {name: read_file(folder / name) for name in required}
     for name in binaries:
         validate_binary(data[name], target, name)
-    sums = read_text(folder / "SHA256SUMS")
+    sums = manifest_text(read_file(folder / "SHA256SUMS"), "SHA256SUMS")
     listed = {}
     for line in sums.splitlines():
         match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?([^\s/\\]+)", line)
@@ -407,7 +415,8 @@ def main() -> None:
             write_archive(archive, target, files)
             verify_archive(archive, target, files)
             checksums.append(f"{sha256(archive.read_bytes())}  {filename}\n")
-        (staging / "SHA256SUMS.txt").write_text("".join(checksums), encoding="utf-8")
+        with (staging / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as manifest:
+            manifest.write("".join(checksums))
         os.rename(staging, output)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)

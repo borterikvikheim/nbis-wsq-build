@@ -8,7 +8,7 @@ import tarfile
 import zipfile
 
 from package_release import (COMMON, PackageError, SOURCE_SHA256, TARGETS,
-                             WINDOWS_REPORT, clean_text, read_file, sha256,
+                             WINDOWS_REPORT, clean_text, manifest_text, read_file, sha256,
                              validate_binary, validate_compiler_target)
 
 PACKAGE_FILES = {"README.txt", "NIST-NOTICE.txt", "THIRD-PARTY-NOTICES.txt", *COMMON}
@@ -73,7 +73,7 @@ def verify_artifact(folder: Path, target: str, commit: str, kit_version: str,
     if {p.name for p in folder.iterdir()} != {archive_name, "SHA256SUMS.txt"}:
         raise PackageError(f"Artifact must contain only the package and SHA256SUMS.txt: {folder}")
     payload = read_file(archive)
-    checksum = read_file(folder / "SHA256SUMS.txt").decode("utf-8")
+    checksum = manifest_text(read_file(folder / "SHA256SUMS.txt"), "SHA256SUMS.txt")
     if checksum != f"{sha256(payload)}  {archive_name}\n":
         raise PackageError(f"Archive SHA-256 mismatch: {archive_name}")
     package = read_members(archive, target)
@@ -91,14 +91,14 @@ def verify_artifact(folder: Path, target: str, commit: str, kit_version: str,
     validate_compiler_target(info["Compiler target"], target)
     suffix = ".exe" if target.startswith("windows-") else ""
     binaries = (f"cwsq{suffix}", f"dwsq{suffix}")
-    sums = package["SHA256SUMS"].decode("ascii").splitlines()
+    sums = manifest_text(package["SHA256SUMS"], "SHA256SUMS").splitlines()
     expected_sums = [f"{sha256(package[name])}  {name}" for name in binaries]
     if sums != expected_sums:
         raise PackageError(f"Binary SHA256SUMS mismatch: {archive_name}")
     for name in binaries:
         validate_binary(package[name], target, name)
     for name in ("NIST-NOTICE.txt", "THIRD-PARTY-NOTICES.txt"):
-        if package[name] != read_file(notices / name):
+        if package[name].replace(b"\r\n", b"\n") != read_file(notices / name).replace(b"\r\n", b"\n"):
             raise PackageError(f"Notice differs from reviewed original: {archive_name}/{name}")
     if "PASS: RAW -> WSQ -> RAW" not in package["TEST-RESULT.txt"].decode("utf-8"):
         raise PackageError(f"Missing WSQ smoke test: {archive_name}")
@@ -158,9 +158,11 @@ def main() -> None:
         combined_sums.append(f"{sha256(read_file(matches[0] / filename))}  {filename}\n")
     result = "\n".join(report) + "\n"
     if args.manifest_out:
-        args.manifest_out.write_text(result, encoding="utf-8", errors="strict")
+        with args.manifest_out.open("w", encoding="utf-8", errors="strict", newline="\n") as report_file:
+            report_file.write(result)
     if args.checksums_out:
-        args.checksums_out.write_text("".join(combined_sums), encoding="utf-8", errors="strict")
+        with args.checksums_out.open("w", encoding="ascii", newline="\n") as checksums_file:
+            checksums_file.write("".join(combined_sums))
     print(result, end="")
 
 

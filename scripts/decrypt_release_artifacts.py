@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 
 from encrypt_release_artifacts import ENCRYPTED_SUMS, MAX_PACKAGE, sha256_file
-from package_release import PackageError, TARGETS
+from package_release import PackageError, TARGETS, manifest_text
 
 MAX_ENCRYPTED = 300 * 1024 * 1024
 ARTIFACT = re.compile(
@@ -32,7 +32,7 @@ def encrypted_input(folder: Path) -> tuple[str, str, Path]:
     if (not cipher.is_file() or cipher.is_symlink() or cipher.stat().st_size > MAX_ENCRYPTED or
             not sums.is_file() or sums.is_symlink() or sums.stat().st_size > 256):
         raise PackageError("Encrypted artifact files are unavailable or too large")
-    if sums.read_text(encoding="ascii") != f"{sha256_file(cipher)}  {cipher.name}\n":
+    if manifest_text(sums.read_bytes(), ENCRYPTED_SUMS) != f"{sha256_file(cipher)}  {cipher.name}\n":
         raise PackageError("Encrypted artifact SHA-256 mismatch")
     return target, f"nbis-wsq-{target}-{commit}-{run_id}-{attempt}", cipher
 
@@ -59,7 +59,7 @@ def safe_extract_bundle(bundle: Path, destination: Path, target: str) -> None:
                 shutil.copyfileobj(source, output)
     archive_file = destination / package[0].name
     expected = f"{sha256_file(archive_file)}  {archive_file.name}\n"
-    if (destination / "SHA256SUMS.txt").read_text(encoding="ascii") != expected:
+    if manifest_text((destination / "SHA256SUMS.txt").read_bytes(), "SHA256SUMS.txt") != expected:
         raise PackageError("Decrypted distribution archive SHA-256 mismatch")
 
 

@@ -1,0 +1,12 @@
+# Keep reviewed notices and build metadata sources stable across checkouts.
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
+/*.md text eol=lf
+/*.sh text eol=lf
+/*.ps1 text eol=lf
+/BUILD-KIT-VERSION text eol=lf
+/notices/*.txt text eol=lf
+/source/README.txt text eol=lf
+/scripts/*.py text eol=lf
+/tests/*.py text eol=lf
+/.github/workflows/*.yml text eol=lf

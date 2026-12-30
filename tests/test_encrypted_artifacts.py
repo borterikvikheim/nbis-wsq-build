@@ -66,6 +66,7 @@ class EncryptedArtifactTests(unittest.TestCase):
                                   "12345", "1", self.recipient, Path(self.age))
         self.assertEqual({p.name for p in output.iterdir()},
                          {f"{name}.tar.gz.age", encrypt.ENCRYPTED_SUMS})
+        self.assertNotIn(b"\r", (output / encrypt.ENCRYPTED_SUMS).read_bytes())
         return output
 
     def test_four_platform_roundtrip_passes_existing_release_validator(self):

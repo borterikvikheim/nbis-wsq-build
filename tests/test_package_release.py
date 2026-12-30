@@ -121,6 +121,30 @@ class PackageTests(unittest.TestCase):
             text=True, capture_output=True,
         )
 
+    def windows_candidate(self):
+        self.output = Path(self.temp.name) / f"nbis-wsq-windows-x86_64-{COMMIT}-12345-1"
+        result = self.invoke("--target", "windows-x86_64", "--run-id", "12345",
+                             "--run-attempt", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = next(self.output.glob("*.zip"))
+        return archive, self.output / "SHA256SUMS.txt"
+
+    def rewrite_synthetic_zip(self, archive, changes):
+        replacement = archive.with_name(archive.name + ".tmp")
+        with zipfile.ZipFile(archive) as source, zipfile.ZipFile(replacement, "w") as output:
+            for member in source.infolist():
+                data = source.read(member)
+                for suffix, transform in changes.items():
+                    if member.filename.endswith(suffix):
+                        data = transform(data)
+                output.writestr(member, data)
+        archive.write_bytes(replacement.read_bytes())
+        replacement.unlink()
+
+    def verify_windows_candidate(self):
+        return validate_release_set.verify_artifact(
+            self.output, "windows-x86_64", COMMIT, "0.1.0", ROOT / "notices", False)
+
     def test_four_archives_are_allowlisted_and_executable_modes_survive(self):
         (self.root / "source.zip").write_bytes(b"must not be packaged")
         result = self.invoke()
@@ -128,6 +152,7 @@ class PackageTests(unittest.TestCase):
         archives = sorted(p for p in self.output.iterdir() if p.suffix in (".gz", ".zip"))
         self.assertEqual(len(archives), 4)
         checksum_text = (self.output / "SHA256SUMS.txt").read_text()
+        self.assertNotIn(b"\r", (self.output / "SHA256SUMS.txt").read_bytes())
         for archive in archives:
             self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest(), checksum_text)
             if archive.suffix == ".gz":
@@ -246,6 +271,49 @@ class PackageTests(unittest.TestCase):
             self.assertIn("Workflow run: 12345", text)
             self.assertIn("Run attempt: 2", text)
 
+    def test_lf_and_crlf_archive_manifests_preserve_exact_archive_hash(self):
+        archive, manifest = self.windows_candidate()
+        self.assertNotIn(b"\r", manifest.read_bytes())
+        self.verify_windows_candidate()
+        manifest.write_bytes(manifest.read_bytes().replace(b"\n", b"\r\n"))
+        self.verify_windows_candidate()
+        manifest.write_bytes(("0" * 64 + f"  {archive.name}\r\n").encode("ascii"))
+        with self.assertRaisesRegex(pack.PackageError, "Archive SHA-256 mismatch"):
+            self.verify_windows_candidate()
+        manifest.write_bytes(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\r".encode())
+        with self.assertRaisesRegex(pack.PackageError, "Unsupported line endings"):
+            self.verify_windows_candidate()
+
+    def test_crlf_notices_match_only_when_other_bytes_are_identical(self):
+        archive, manifest = self.windows_candidate()
+        to_crlf = lambda data: data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        self.rewrite_synthetic_zip(archive, {
+            "/NIST-NOTICE.txt": to_crlf,
+            "/THIRD-PARTY-NOTICES.txt": to_crlf,
+        })
+        manifest.write_bytes(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\r\n".encode())
+        self.verify_windows_candidate()
+        self.rewrite_synthetic_zip(archive, {
+            "/NIST-NOTICE.txt": lambda data: data.replace(b"NIST NBIS 5.0.0", b"NIST NBIS 5.0.1", 1),
+        })
+        manifest.write_bytes(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\r\n".encode())
+        with self.assertRaisesRegex(pack.PackageError, "Notice differs from reviewed original"):
+            self.verify_windows_candidate()
+
+    def test_crlf_inner_manifest_and_wrong_binary_checksum(self):
+        archive, manifest = self.windows_candidate()
+        self.rewrite_synthetic_zip(archive, {
+            "/SHA256SUMS": lambda data: data.replace(b"\n", b"\r\n"),
+        })
+        manifest.write_bytes(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n".encode())
+        self.verify_windows_candidate()
+        self.rewrite_synthetic_zip(archive, {
+            "/SHA256SUMS": lambda data: b"0" * 64 + data[64:],
+        })
+        manifest.write_bytes(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n".encode())
+        with self.assertRaisesRegex(pack.PackageError, "Binary SHA256SUMS mismatch"):
+            self.verify_windows_candidate()
+
     def test_all_platforms_keep_distinct_build_and_compiler_targets(self):
         compiler_targets = {
             "linux-x86_64": "x86_64-linux-gnu",
@@ -293,9 +361,11 @@ class PackageTests(unittest.TestCase):
         command = [sys.executable, str(ROOT / "scripts/validate_release_set.py"),
                    "--artifacts-dir", str(artifact_root), "--kit-version", "0.1.0",
                    "--commit", COMMIT]
-        check = subprocess.run(command, text=True, capture_output=True)
+        sums_out = Path(self.temp.name) / "release-SHA256SUMS.txt"
+        check = subprocess.run([*command, "--checksums-out", str(sums_out)], text=True, capture_output=True)
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertEqual(check.stdout.count("run 10"), 4)
+        self.assertNotIn(b"\r", sums_out.read_bytes())
         first = next(artifact_root.glob("*linux-x86_64*/*.tar.gz"))
         first.write_bytes(first.read_bytes() + b"tampered")
         check = subprocess.run(command, text=True, capture_output=True)

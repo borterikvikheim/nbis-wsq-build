@@ -16,7 +16,7 @@ from typing import Optional
 import urllib.request
 import zipfile
 
-from package_release import PackageError, TARGETS
+from package_release import PackageError, TARGETS, manifest_text
 
 AGE_VERSION = "1.3.2"
 # SHA-256 digests shown on the official age v1.3.2 GitHub release assets page.
@@ -68,7 +68,7 @@ def validated_inputs(folder: Path, target: str, kit_version: str) -> tuple[Path,
             not sums.is_file() or sums.is_symlink()):
         raise PackageError("Validated package files are unavailable or too large")
     expected = f"{sha256_file(archive)}  {archive.name}\n"
-    if sums.read_text(encoding="ascii") != expected:
+    if manifest_text(sums.read_bytes(), "SHA256SUMS.txt") != expected:
         raise PackageError("Validated package SHA-256 mismatch")
     return archive, sums
 
@@ -151,8 +151,8 @@ def encrypt_candidate(input_dir: Path, output_dir: Path, target: str, kit_versio
                 header = encrypted.read(24)
             if not header.startswith(b"age-encryption.org/v1\n"):
                 raise PackageError("age output format check failed")
-            (staging / ENCRYPTED_SUMS).write_text(
-                f"{sha256_file(cipher)}  {cipher.name}\n", encoding="ascii")
+            with (staging / ENCRYPTED_SUMS).open("w", encoding="ascii", newline="\n") as manifest:
+                manifest.write(f"{sha256_file(cipher)}  {cipher.name}\n")
         os.rename(staging, output_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)

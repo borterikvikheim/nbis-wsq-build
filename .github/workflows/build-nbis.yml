@@ -14,6 +14,11 @@ on:
           - macos-arm64
           - macos-x86_64
           - windows-x86_64
+      upload_artifacts:
+        description: Upload validated packages after maintainer rights approval (publicly accessible)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -205,14 +210,18 @@ jobs:
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           cat release-candidates/windows-x86_64/SHA256SUMS.txt
 
-      # Intentionally disabled. Enable only after explicit maintainer approval of
-      # the rights review; the repository is public, so Actions artifacts are accessible.
+      # A maintainer may opt in only after approving the rights review. This
+      # follows all build, notice, binary inspection, test, and package checks.
       - name: Upload approved release candidate
-        if: ${{ false }}
+        id: upload_candidate
+        if: ${{ success() && inputs.upload_artifacts && (steps.package_unix.outcome == 'success' || steps.package_windows.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node.js 24)
         with:
           name: nbis-wsq-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: release-candidates/${{ matrix.target }}/*
+          path: |
+            release-candidates/${{ matrix.target }}/nbis-wsq-kit-v*-nbis-5.0.0-${{ matrix.target }}.tar.gz
+            release-candidates/${{ matrix.target }}/nbis-wsq-kit-v*-nbis-5.0.0-${{ matrix.target }}.zip
+            release-candidates/${{ matrix.target }}/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -253,5 +262,7 @@ jobs:
               cat 'dist/${{ matrix.target }}/SYMBOL-REVIEW.txt'
               echo '```'
             fi
-            echo '- Binary artifact upload and release: disabled pending rights approval'
+            echo "- Artifact upload requested: ${{ inputs.upload_artifacts }}"
+            echo "- Artifact upload: ${{ steps.upload_candidate.outcome }}"
+            echo '- GitHub Release publication: manual only'
           } >> "$GITHUB_STEP_SUMMARY"

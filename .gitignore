@@ -14,8 +14,13 @@ Rel_5.0.0/
 /release-input/
 /release-candidates/
 /release-artifacts/
+/encrypted-artifacts/
+/encrypted-downloads/
+/private-releases/
 /release-manifest.txt
 /release-SHA256SUMS.txt
+SHA256SUMS.age.txt
+*.age
 build/
 out/
 tmp/
@@ -58,6 +63,11 @@ build-rules.diff
 .venv/
 *.pem
 *.key
+*.agekey
+age-identity*
+identity.txt
+key.txt
+.age/
 *.p12
 __pycache__/
 *.pyc

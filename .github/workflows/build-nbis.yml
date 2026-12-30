@@ -15,7 +15,7 @@ on:
           - macos-x86_64
           - windows-x86_64
       upload_artifacts:
-        description: Upload validated packages after maintainer rights approval (publicly accessible)
+        description: Upload age-encrypted candidates after maintainer rights approval
         required: false
         type: boolean
         default: false
@@ -210,18 +210,45 @@ jobs:
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           cat release-candidates/windows-x86_64/SHA256SUMS.txt
 
-      # A maintainer may opt in only after approving the rights review. This
-      # follows all build, notice, binary inspection, test, and package checks.
-      - name: Upload approved release candidate
+      # Plaintext candidates stay on the runner. Both steps fail closed when
+      # NBIS_AGE_RECIPIENT is absent or invalid; age is downloaded by pinned hash.
+      - name: Encrypt validated candidate (Linux and macOS)
+        id: encrypt_unix
+        if: ${{ success() && inputs.upload_artifacts && steps.package_unix.outcome == 'success' }}
+        shell: bash
+        env:
+          NBIS_AGE_RECIPIENT: ${{ vars.NBIS_AGE_RECIPIENT }}
+        run: |
+          python3 scripts/encrypt_release_artifacts.py \
+            --input-dir 'release-candidates/${{ matrix.target }}' \
+            --output-dir 'encrypted-artifacts/${{ matrix.target }}' \
+            --target '${{ matrix.target }}' --kit-version "$(cat BUILD-KIT-VERSION)" \
+            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Encrypt validated candidate (Windows)
+        id: encrypt_windows
+        if: ${{ success() && inputs.upload_artifacts && steps.package_windows.outcome == 'success' }}
+        shell: msys2 {0}
+        env:
+          NBIS_AGE_RECIPIENT: ${{ vars.NBIS_AGE_RECIPIENT }}
+        run: |
+          python scripts/encrypt_release_artifacts.py \
+            --input-dir release-candidates/windows-x86_64 \
+            --output-dir encrypted-artifacts/windows-x86_64 \
+            --target windows-x86_64 --kit-version "$(cat BUILD-KIT-VERSION)" \
+            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Upload encrypted release candidate
         id: upload_candidate
-        if: ${{ success() && inputs.upload_artifacts && (steps.package_unix.outcome == 'success' || steps.package_windows.outcome == 'success') }}
+        if: ${{ success() && inputs.upload_artifacts && (steps.encrypt_unix.outcome == 'success' || steps.encrypt_windows.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node.js 24)
         with:
-          name: nbis-wsq-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: nbis-wsq-encrypted-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            release-candidates/${{ matrix.target }}/nbis-wsq-kit-v*-nbis-5.0.0-${{ matrix.target }}.tar.gz
-            release-candidates/${{ matrix.target }}/nbis-wsq-kit-v*-nbis-5.0.0-${{ matrix.target }}.zip
-            release-candidates/${{ matrix.target }}/SHA256SUMS.txt
+            encrypted-artifacts/${{ matrix.target }}/nbis-wsq-encrypted-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz.age
+            encrypted-artifacts/${{ matrix.target }}/SHA256SUMS.age.txt
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -263,6 +290,7 @@ jobs:
               echo '```'
             fi
             echo "- Artifact upload requested: ${{ inputs.upload_artifacts }}"
+            echo "- Candidate encryption: ${{ steps.encrypt_unix.outcome }} / ${{ steps.encrypt_windows.outcome }}"
             echo "- Artifact upload: ${{ steps.upload_candidate.outcome }}"
-            echo '- GitHub Release publication: manual only'
+            echo '- Public GitHub Release: not configured'
           } >> "$GITHUB_STEP_SUMMARY"
